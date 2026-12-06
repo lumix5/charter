@@ -26,7 +26,7 @@ jobs:
           echo "holds: $(apt-mark showhold | tr '\n' ' ')"
           sha256sum /var/cache/apt/archives/anon_*.deb /var/cache/apt/archives/anon-geoipdb_*.deb 2>/dev/null || echo "(apt cache empty)"
           docker image inspect --format 'caddy image arch: {{.Architecture}}' caddy:2.10.2@sha256:c3d7ee5d2b11f9dc54f947f68a734c84e9c9666c92c88a7f30b9cba5da182adb
-          docker run --rm caddy:2.10.2@sha256:c3d7ee5d2b11f9dc54f947f68a734c84e9c9666c92c88a7f30b9cba5da182adb version
+          docker run --rm caddy:2.10.2@sha256:c3d7ee5d2b11f9dc54f947f68a734c84e9c9666c92c88a7f30b9cba5da182adb caddy version
           echo "charter-caddy.service: $(systemctl is-active charter-caddy.service)"
           sudo docker run --rm --runtime runsc hello-world
       - name: build as charter (README "Run a host", steps 2-3)
