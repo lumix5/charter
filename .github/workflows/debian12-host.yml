@@ -1,0 +1,348 @@
+# Fork-only proof for #762 (not part of the upstream pull request; this branch lives in the fork):
+# deploy/host/install-host.sh and install-home.sh on real Debian 12 (bookworm) machines, QEMU guests on
+# GitHub-hosted runners. The amd64 guest (KVM) is then built, started as a host and registered with the door
+# (https://charterhome.dev) through a Pinggy tunnel, until the door's probe passes and its offer is in
+# GET /v1/offers. The arm64 guest (TCG: the arm64 runner has no /dev/kvm) gets both installs. An Ubuntu 24.04
+# (noble) guest runs the script from main (anon 0.4.11.1 since 6ef6a26) and then this branch's, for comparison:
+# both to `install-host: done`, and the same sources, keys and pins.
+name: debian12 host install
+on:
+  push:
+    branches: ['ci/debian12-host-762']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  guest:
+    name: ${{ matrix.system }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            system: Debian 12 (bookworm), amd64
+            runner: ubuntu-24.04
+            guest: debian12
+            image: https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-amd64.qcow2
+            qemu: qemu-system-x86
+            memory: 8G
+            # What install-host.sh from main says on this system before the change.
+            before: 'made for Ubuntu 24.04 (noble), this is Debian GNU/Linux 12 (bookworm)'
+            register: yes
+          - arch: arm64
+            system: Debian 12 (bookworm), arm64
+            runner: ubuntu-24.04-arm
+            guest: debian12
+            image: https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-arm64.qcow2
+            qemu: qemu-system-arm qemu-efi-aarch64
+            memory: 7G
+            before: 'made for Ubuntu 24.04 (noble), this is Debian GNU/Linux 12 (bookworm)'
+            register: no
+          - arch: ubuntu
+            system: Ubuntu 24.04 (noble), amd64
+            runner: ubuntu-24.04
+            guest: noble
+            image: https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img
+            qemu: qemu-system-x86
+            memory: 8G
+            before: 'install-host: done'
+            register: no
+    steps:
+      - uses: actions/checkout@v4
+      - name: QEMU, and the ${{ matrix.system }} guest
+        env:
+          IMAGE: ${{ matrix.image }}
+          MEMORY: ${{ matrix.memory }}
+          GUEST: ${{ matrix.guest }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -e
+          ls -la /dev/kvm || echo "no /dev/kvm: TCG"
+          df -h / "$RUNNER_TEMP" | sed 's/^/  /'
+          sudo apt-get update -q
+          sudo apt-get install -y -q ${{ matrix.qemu }} qemu-utils cloud-image-utils >/dev/null
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "$IMAGE"
+          img=$(basename "$IMAGE")
+          qemu-img resize "$img" 20G
+          ssh-keygen -q -t ed25519 -N '' -f id
+          {
+            echo '#cloud-config'
+            echo 'ssh_pwauth: false'
+            echo 'users:'
+            echo '  - name: ci'
+            echo '    sudo: ALL=(ALL) NOPASSWD:ALL'
+            echo '    shell: /bin/bash'
+            echo '    ssh_authorized_keys:'
+            echo "      - $(cat id.pub)"
+          } > user-data
+          printf 'instance-id: ci-%s\nlocal-hostname: %s\n' "$ARCH" "$GUEST" > meta-data
+          cloud-localds seed.iso user-data meta-data
+          sudo qemu-system-x86_64 --version | sed -n 1p
+          sudo modprobe kvm 2>/dev/null || true
+          common="-smp 4 -m $MEMORY -fsdev local,id=fs0,path=$GITHUB_WORKSPACE,security_model=none -device virtio-9p-pci,fsdev=fs0,mount_tag=repo -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2222-:22 -device virtio-net-pci,netdev=n0 -display none -chardev file,id=ser,path=$RUNNER_TEMP/serial.log -serial chardev:ser -daemonize -pidfile qemu.pid"
+          case "$ARCH" in
+            amd64|ubuntu)
+              if sudo test -w /dev/kvm; then accel='-enable-kvm -cpu host'; else accel='-accel tcg,thread=multi -cpu max'; fi
+              echo "accel: $accel"
+              sudo qemu-system-x86_64 $accel $common \
+                -drive file="$img",if=virtio,format=qcow2 \
+                -drive file=seed.iso,if=virtio,media=cdrom,format=raw ;;
+            arm64)
+              echo "accel: tcg (no /dev/kvm on this runner)"
+              sudo qemu-system-aarch64 -accel tcg,thread=multi -cpu max -M virt $common \
+                -bios /usr/share/qemu-efi-aarch64/QEMU_EFI.fd \
+                -drive if=none,file="$img",format=qcow2,id=hd0 -device virtio-blk-pci,drive=hd0 \
+                -drive if=none,file=seed.iso,format=raw,id=seed,readonly=on -device virtio-blk-pci,drive=seed ;;
+          esac
+          sudo chmod 644 serial.log
+          mkdir -p ~/.ssh
+          printf 'Host vm\n  HostName 127.0.0.1\n  Port 2222\n  User ci\n  IdentityFile %s\n  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n  LogLevel ERROR\n' "$RUNNER_TEMP/id" > ~/.ssh/config
+          for i in $(seq 1 120); do ssh vm true 2>/dev/null && break; sleep 5; done
+          ssh vm 'bash -s' <<'EOF'
+          for i in $(seq 1 60); do cloud-init status --wait >/dev/null 2>&1 && break; sleep 5; done
+          cloud-init status || true
+          . /etc/os-release; echo "$PRETTY_NAME"
+          uname -rm; dpkg --print-architecture; nproc; free -m | sed -n 2p; df -h / | sed -n 2p
+          EOF
+      - name: the checkout, in the guest
+        run: |
+          set -e
+          echo "checkout: $(git log --oneline -1)"
+          if ! ssh vm 'sudo mkdir -p /mnt/repo && sudo mount -t 9p -o trans=virtio,version=9p2000.L,ro repo /mnt/repo' 2>/dev/null; then
+            echo "(no 9p: copying the checkout over ssh)"
+            tar -C "$GITHUB_WORKSPACE" -cf - . | ssh vm 'sudo mkdir -p /mnt/repo && sudo tar -C /mnt/repo -xf -'
+          fi
+          ssh vm 'ls /mnt/repo | tr "\n" " "; echo; grep -c debian:bookworm /mnt/repo/deploy/host/install-host.sh'
+      - name: before, install-host.sh from main on this system
+        env:
+          BEFORE: ${{ matrix.before }}
+        run: |
+          set -e
+          git fetch --quiet --depth=1 https://github.com/drew-dot-com/charter.git main
+          git archive FETCH_HEAD deploy/host | ssh vm 'sudo mkdir -p /mnt/main && sudo tar -C /mnt/main -xf -'
+          echo "main is $(git rev-parse --short FETCH_HEAD)"
+          set +e
+          ssh vm 'sudo bash /mnt/main/deploy/host/install-host.sh' > "$RUNNER_TEMP/install-host.main.log" 2>&1
+          rc=$?
+          set -e
+          echo "install-host.sh from main: exit $rc, last lines:"
+          tail -n 2 "$RUNNER_TEMP/install-host.main.log"
+          grep -qF -- "$BEFORE" "$RUNNER_TEMP/install-host.main.log" || { echo "expected the line: $BEFORE"; exit 1; }
+          ssh vm 'sudo bash -s' <<'EOF'
+          echo "--- what main's script left configured before it stopped"
+          cat /etc/apt/sources.list.d/*.list
+          for k in /etc/apt/keyrings/*.asc; do echo "$(basename "$k"): $(gpg --batch --show-keys --with-colons "$k" 2>/dev/null | awk -F: '$1 == "pub" { want = 1; next } $1 == "fpr" && want { print $10; want = 0 }')"; done
+          cat /etc/apt/preferences.d/*.pref | grep -E '^(Package|Pin: origin)'
+          { for f in /etc/apt/sources.list.d/*.list; do echo "== $f"; cat "$f"; done; for k in /etc/apt/keyrings/*.asc; do echo "== $k $(gpg --batch --show-keys --with-colons "$k" 2>/dev/null | awk -F: '$1 == "pub" { want = 1; next } $1 == "fpr" && want { print $10; want = 0 }')"; done; for f in /etc/apt/preferences.d/*.pref; do echo "== $f"; cat "$f"; done; } > /tmp/cfg-main.txt
+          wc -l /tmp/cfg-main.txt
+          EOF
+      - name: install-host.sh from this branch, without HOST_NAME
+        if: matrix.arch != 'ubuntu'
+        run: |
+          set -e
+          ssh vm 'sudo bash /mnt/repo/deploy/host/install-host.sh' > "$RUNNER_TEMP/install-host.new.log" 2>&1 || { tail -n 30 "$RUNNER_TEMP/install-host.new.log"; exit 1; }
+          grep -E '^install-host:' "$RUNNER_TEMP/install-host.new.log"
+      - name: on noble, this branch's script runs to the end as main's does, and leaves the same apt configuration
+        if: matrix.arch == 'ubuntu'
+        run: |
+          set -e
+          ssh vm 'sudo bash /mnt/repo/deploy/host/install-host.sh' > "$RUNNER_TEMP/install-host.new.log" 2>&1 || { tail -n 30 "$RUNNER_TEMP/install-host.new.log"; exit 1; }
+          grep -E '^install-host:' "$RUNNER_TEMP/install-host.new.log"
+          grep -qF -- 'install-host: done' "$RUNNER_TEMP/install-host.new.log"
+          ssh vm 'sudo bash -s' <<'EOF'
+          set -e
+          echo "--- what this branch's script configured, against main's"
+          { for f in /etc/apt/sources.list.d/*.list; do echo "== $f"; cat "$f"; done; for k in /etc/apt/keyrings/*.asc; do echo "== $k $(gpg --batch --show-keys --with-colons "$k" 2>/dev/null | awk -F: '$1 == "pub" { want = 1; next } $1 == "fpr" && want { print $10; want = 0 }')"; done; for f in /etc/apt/preferences.d/*.pref; do echo "== $f"; cat "$f"; done; } > /tmp/cfg-new.txt
+          diff /tmp/cfg-main.txt /tmp/cfg-new.txt && echo "same sources, keys and pins as main"
+          EOF
+      - name: what it installed
+        run: |
+          ssh vm 'sudo bash -s' <<'EOF'
+          echo "--- versions"
+          docker --version; runsc --version | sed -n 1p; node --version; anon --version | sed -n 1p
+          echo "runtimes: $(docker info --format '{{range $k, $v := .Runtimes}}{{$k}} {{end}}')"
+          echo "holds: $(apt-mark showhold | tr '\n' ' ')"
+          sha256sum /var/cache/apt/archives/anon_*.deb /var/cache/apt/archives/anon-geoipdb_*.deb 2>/dev/null || echo "(apt cache empty)"
+          echo "--- /etc/apt/sources.list.d"
+          cat /etc/apt/sources.list.d/*.list
+          echo "--- /etc/apt/preferences.d"
+          cat /etc/apt/preferences.d/*.pref
+          echo "--- the keys, by fingerprint"
+          for k in /etc/apt/keyrings/*.asc; do echo "$(basename "$k"): $(gpg --batch --show-keys --with-colons "$k" 2>/dev/null | awk -F: '$1 == "pub" { want = 1; next } $1 == "fpr" && want { print $10; want = 0 }')"; done
+          echo "--- systemd units"
+          for u in docker charter-caddy anon; do echo "$u.service: $(systemctl is-active $u.service 2>/dev/null) / $(systemctl is-enabled $u.service 2>/dev/null)"; done
+          echo "--- the check the script prints, as charter"
+          sudo -iu charter docker run --rm --runtime runsc hello-world
+          echo "--- charter's user manager"
+          loginctl show-user charter -p Linger -p State -p RuntimePath || true
+          systemctl is-active "user@$(id -u charter).service" || true
+          echo "sudo -iu charter leaves XDG_RUNTIME_DIR: $(sudo -iu charter bash -c 'echo "${XDG_RUNTIME_DIR:-unset}"')"
+          EOF
+      - name: the Caddy half, with a name Caddy gives a local certificate (c.localhost), so no ACME request leaves the machine
+        if: matrix.arch != 'ubuntu'
+        run: |
+          ssh vm 'sudo bash -s' <<'EOF'
+          set -e
+          HOST_NAME=c.localhost bash /mnt/repo/deploy/host/install-host.sh > /tmp/install-host.caddy.log 2>&1 || { tail -n 20 /tmp/install-host.caddy.log; exit 1; }
+          grep -E '^install-host: caddy' /tmp/install-host.caddy.log
+          sleep 8
+          echo "charter-caddy.service: $(systemctl is-active charter-caddy.service) / $(systemctl is-enabled charter-caddy.service)"
+          docker ps --filter name=charter-caddy --format 'container: {{.Image}}  {{.Status}}'
+          docker image inspect --format 'caddy image arch: {{.Architecture}}' caddy:2.10.2@sha256:c3d7ee5d2b11f9dc54f947f68a734c84e9c9666c92c88a7f30b9cba5da182adb
+          docker logs charter-caddy 2>&1 | grep -E 'certificate obtained|error' | sed -E 's/"ts":[0-9.]+,//' | cut -c1-220 | head -n 4
+          echo "--- listening on the host network"
+          ss -ltn | grep -E ':(80|443) ' | awk '{print $4}' | sort -u
+          echo "--- the certificate Caddy serves for c.localhost"
+          curl -vsk --max-time 10 --resolve c.localhost:443:127.0.0.1 -o /tmp/offer.json https://c.localhost/v1/offer 2>&1 | grep -E '^\* (subject|issuer|start date|expire date)|^< HTTP' || true
+          echo "--- the answer from 127.0.0.1:7401 through Caddy"
+          head -c 300 /tmp/offer.json 2>/dev/null; echo
+          cat /etc/charter-caddy/Caddyfile
+          EOF
+      - name: build as charter (README, Run a host, steps 2-3) and the python image
+        if: matrix.register == 'yes'
+        run: |
+          ssh vm 'sudo bash -s' <<'EOF'
+          set -e
+          sudo -iu charter cp -r /mnt/repo charter
+          chown -R charter:charter /home/charter/charter
+          sudo -iu charter bash -c 'cd charter && npm ci && npm run build && npm install -g --prefix ~/.local .'
+          addr=$(sudo -iu charter bash -c 'cd charter && node deploy/door/new-claim-key.mjs ~/.config/charter/claim-key')
+          echo "claim key made for $addr"
+          echo "$addr" > /root/payto
+          sudo -iu charter bash -c 'cd charter && docker build -q -t charter-job-python jobs/python'
+          docker image ls --format '{{.Repository}}:{{.Tag}}  {{.Size}}'
+          EOF
+      - name: install-home.sh from this branch, with the anon install-host.sh pinned
+        if: matrix.arch != 'ubuntu'
+        run: |
+          ssh vm 'sudo bash -s' <<'EOF'
+          set -e
+          cd /mnt/repo/deploy/host
+          SUDO_USER=charter ANON_BIN=/usr/bin/anon ANON_GEOIP=/usr/share/anon/geoip ANON_GEOIP6=/usr/share/anon/geoip6 ./install-home.sh
+          sleep 5
+          echo "--- units"
+          for u in charter-home-net charter-home-fw charter-anon; do echo "$u: $(systemctl is-active $u.service) / $(systemctl is-enabled $u.service 2>/dev/null)"; done
+          echo "--- charter's user units and timers"
+          u=$(id -u charter)
+          echo "user manager: $(systemctl is-active "user@$u.service")"
+          sudo -iu charter env XDG_RUNTIME_DIR=/run/user/$u systemctl --user list-units 'charter-*' --no-legend || true
+          sudo -iu charter env XDG_RUNTIME_DIR=/run/user/$u systemctl --user list-timers 'charter-*' --no-legend || true
+          echo "--- bridges"
+          ip -4 -o addr show | grep -E 'br-|docker0' || true
+          echo "--- iptables INPUT"
+          iptables -S INPUT | sed -n '1,14p'
+          echo "--- ip6tables INPUT (the bridge's DROP)"
+          ip6tables -S INPUT | grep br- || true
+          iptables --version
+          echo "--- the copied anon and GeoIP files"
+          ls -la /home/charter/.local/bin/anon /home/charter/.local/share/charter/anon/geoip/
+          grep -E 'ExecStart|User=' /etc/systemd/system/charter-anon.service
+          EOF
+      - name: a public address, a Pinggy tunnel in the guest to 127.0.0.1:7401
+        if: matrix.register == 'yes'
+        id: tunnel
+        run: |
+          set -e
+          ssh vm 'sudo bash -s' <<'EOF'
+          set -e
+          systemd-run --unit=charter-tunnel -p Environment=HOME=/root \
+            ssh -T -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+              -o ServerAliveInterval=20 -o ServerAliveCountMax=3 -p 443 -R0:127.0.0.1:7401 free.pinggy.io
+          EOF
+          url=""
+          for i in $(seq 1 60); do
+            url=$(ssh vm 'sudo journalctl -u charter-tunnel --no-pager -o cat 2>/dev/null' | grep -E '^https://[a-z0-9.-]+$' | grep -v dashboard | head -n 1 || true)
+            [ -n "$url" ] && break
+            sleep 3
+          done
+          if [ -z "$url" ]; then ssh vm 'sudo journalctl -u charter-tunnel --no-pager -o cat | tail -n 20'; exit 1; fi
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "the host's address: $url"
+      - name: the env, and charter-host
+        if: matrix.register == 'yes'
+        run: |
+          set -e
+          url=${{ steps.tunnel.outputs.url }}
+          printf '%s\n' "$url" | ssh vm 'sudo tee /root/host-url >/dev/null'
+          ssh vm 'sudo bash -s' <<'EOF'
+          set -e
+          url=$(cat /root/host-url)
+          addr=$(cat /root/payto)
+          sed -i -e "s|^CHARTER_HOST_URL=.*|CHARTER_HOST_URL=$url|" -e "s|^CHARTER_HOST_PAY_TO=.*|CHARTER_HOST_PAY_TO=$addr|" \
+            -e 's|^CHARTER_ALLOW_IMAGES=.*|CHARTER_ALLOW_IMAGES=charter-job-python|' /home/charter/.config/charter/env
+          grep -E '^CHARTER_(HOST_URL|HOST_PAY_TO|DOOR_URL|HOST_PORT|ALLOW_IMAGES|OFFER_ID|TICK_PRICE|INTERVAL_SECONDS)=' /home/charter/.config/charter/env
+          echo "--- charter's user manager"
+          loginctl show-user charter -p Linger -p State -p RuntimePath || true
+          if ! systemctl is-active --quiet "user@$(id -u charter).service"; then
+            echo "--- not running: enable-linger, then start it"
+            loginctl enable-linger charter
+            systemctl start "user@$(id -u charter).service"
+            systemctl status "user@$(id -u charter).service" --no-pager --lines=5 | sed -n '1,14p' || true
+          fi
+          sudo -iu charter bash -c 'mkdir -p ~/.config/systemd/user && cp ~/charter/deploy/host/charter-host.service ~/.config/systemd/user/'
+          echo "--- as charter (README step 4)"
+          if ! sudo -iu charter bash -c 'echo "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-unset}"; systemctl --user daemon-reload && systemctl --user enable --now charter-host'; then
+            echo "--- as charter it failed: with XDG_RUNTIME_DIR set, else from root into charter's manager"
+            sudo -iu charter env XDG_RUNTIME_DIR=/run/user/$(id -u charter) bash -c 'systemctl --user daemon-reload && systemctl --user enable --now charter-host' \
+              || { systemctl --user -M charter@ daemon-reload && systemctl --user -M charter@ enable --now charter-host; }
+          fi
+          sleep 6
+          echo "charter-host: $(systemctl --user -M charter@ is-active charter-host)"
+          echo "--- its offer on loopback"
+          curl -sS http://127.0.0.1:7401/v1/offer | head -c 600; echo
+          echo "--- through the tunnel, from the guest"
+          curl -sS --max-time 30 -o /dev/null -w 'through the tunnel: %{http_code}\n' "$url/v1/offer" || echo "(from the guest, exit $?)"
+          EOF
+          echo "--- through the tunnel, from the runner"
+          curl -sS --max-time 30 -o /dev/null -w 'through the tunnel: %{http_code}\n' "$url/v1/offer"
+      - name: registered and probed, the host at the door
+        if: matrix.register == 'yes'
+        env:
+          URL: ${{ steps.tunnel.outputs.url }}
+        run: |
+          set -e
+          hostid=$(printf '%s' "$URL" | sha256sum | cut -d' ' -f1)
+          echo "url $URL"
+          echo "hostId $hostid"
+          line=""
+          for i in $(seq 1 70); do
+            state=$(curl -sS --max-time 30 https://charterhome.dev/v1/hosts | jq -r --arg h "$hostid" '.[] | select(.hostId == $h) | .state' | head -n 1)
+            line=$(curl -sS --max-time 30 https://charterhome.dev/v1/offers | jq -c --arg h "$hostid" '.[] | select(.offerId | startswith($h + ":"))')
+            echo "$(date -u +%H:%M:%S) hosts: ${state:-not yet}   offers: ${line:+listed}"
+            [ -n "$line" ] && break
+            sleep 30
+          done
+          mkdir -p "$RUNNER_TEMP/journal"
+          echo "--- GET /v1/hosts, the host's entry"
+          curl -sS --max-time 30 https://charterhome.dev/v1/hosts | jq --arg h "$hostid" '.[] | select(.hostId == $h)' | tee "$RUNNER_TEMP/journal/door-hosts-entry.json"
+          echo "--- GET /v1/offers, the host's line"
+          curl -sS --max-time 30 https://charterhome.dev/v1/offers | jq --arg h "$hostid" '.[] | select(.offerId | startswith($h + ":"))' | tee "$RUNNER_TEMP/journal/door-offers-line.json"
+          echo "--- GET /v1/offers | jq -c, the host's line"
+          echo "$line"
+          [ -n "$line" ]
+      - name: what the host saw
+        if: always() && matrix.register == 'yes'
+        run: |
+          ssh vm 'sudo journalctl --no-pager -o cat -u charter-tunnel; sudo -iu charter journalctl --user --no-pager -o cat -u charter-host; sudo journalctl --no-pager -o cat -u charter-anon | tail -n 30' 2>/dev/null \
+            | grep -vE '0x[0-9a-fA-F]{64}' | tail -n 150 || true
+      - name: the host's journal, for the artifact
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/journal"
+          ssh vm 'sudo journalctl --no-pager -o short-iso --since "-3h"' 2>/dev/null | grep -vE '0x[0-9a-fA-F]{64}' > "$RUNNER_TEMP/journal/charter-user-journal.log" || true
+          ssh vm 'cat /tmp/install-host.caddy.log' > "$RUNNER_TEMP/install-host.caddy.log" 2>/dev/null || true
+          ssh vm 'sudo tar -C /tmp -cf - cfg-main.txt cfg-new.txt' 2>/dev/null | tar -C "$RUNNER_TEMP/journal" -xf - 2>/dev/null || true
+          cp "$RUNNER_TEMP"/install-host.*.log "$RUNNER_TEMP/journal/" 2>/dev/null || true
+      - name: stop the host and the tunnel
+        if: always() && matrix.register == 'yes'
+        run: ssh vm 'sudo -iu charter systemctl --user disable --now charter-host 2>/dev/null; sudo systemctl stop charter-tunnel 2>/dev/null; echo stopped' || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: debian12-${{ matrix.arch }}-logs
+          path: |
+            ${{ runner.temp }}/serial.log
+            ${{ runner.temp }}/journal/
+          if-no-files-found: ignore
